@@ -35,6 +35,14 @@
 
 ## 🚀 快速安装
 
+### ⚡ 一句话让 Agent 帮你装
+
+直接把下面这句话发给 Antigravity（或任意 macOS Coding Agent）：
+
+```text
+帮我安装 https://github.com/Maydaytyh/agy-pet ：克隆仓库并执行 `make install`，装好启动后引导我给 `~/Applications/AgyPet.app` 开启辅助功能权限。
+```
+
 ### 环境要求
 - macOS 14.0+（已在 Apple Silicon 实测；Intel `x86_64` 在 CI 中编译验证，暂未在物理 Intel 机型实测）
 - Xcode Command Line Tools（`xcode-select --install`）—— Hook 与安装脚本依赖其中的 `/usr/bin/python3`，源码构建也需要它

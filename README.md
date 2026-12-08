@@ -35,6 +35,14 @@ When running multiple parallel conversations in Google Antigravity on macOS, cli
 
 ## 🚀 Quick Start
 
+### ⚡ Let Your Agent Install It
+
+Just paste this sentence into Antigravity (or any macOS coding agent):
+
+```text
+Install AgyPet for me from https://github.com/Maydaytyh/agy-pet by cloning the repo and running `make install`, then guide me through enabling Accessibility permission for `~/Applications/AgyPet.app`.
+```
+
 ### Requirements
 - macOS 14.0+ (Tested on Apple Silicon; Intel `x86_64` is compiled in CI but currently untested on physical Intel hardware)
 - Xcode Command Line Tools (`xcode-select --install`) — required for `/usr/bin/python3` (used by the hook and installer) and for building from source
