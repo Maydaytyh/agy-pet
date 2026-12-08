@@ -78,10 +78,11 @@ struct ConversationItem: Codable {
     var timestamp: Double
     var unread: Bool
     var visible: Bool
+    var isBranch: Bool
     var remoteURL: String?
 
     enum CodingKeys: String, CodingKey {
-        case conversationId, title, project, body, query, status, timestamp, unread, visible, remoteURL
+        case conversationId, title, project, body, query, status, timestamp, unread, visible, isBranch, remoteURL
     }
 
     init(from decoder: Decoder) throws {
@@ -99,6 +100,7 @@ struct ConversationItem: Codable {
         } else {
             self.visible = (self.status == .working || self.unread)
         }
+        self.isBranch = (try? c.decodeIfPresent(Bool.self, forKey: .isBranch)) ?? false
         self.remoteURL = try? c.decodeIfPresent(String.self, forKey: .remoteURL)
     }
 }
@@ -145,8 +147,9 @@ struct PetStateFile: Decodable {
 // MARK: - Swift-Owned UI State (Written Exclusively by AgyPet.app -> Eliminates Dual-Writer Race)
 
 struct PetUIState: Codable {
-    var dismissed: [String: Double] = [:]      // conversationId -> timestamp when dismissed
-    var titleOverrides: [String: String] = [:] // conversationId -> real sidebar title
+    var dismissed: [String: Double] = [:]       // conversationId -> timestamp when dismissed
+    var titleOverrides: [String: String] = [:]  // conversationId -> real sidebar title
+    var ephemeralIds: [String: Double] = [:]    // /btw side-conversations absent from sidebar (auto-hidden)
 }
 
 // MARK: - Paths & Secure File Helper

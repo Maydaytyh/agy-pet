@@ -273,6 +273,51 @@ class PetHookTests(unittest.TestCase):
         })
         self.assertIsNone(self.read_state()["recent"][0]["remoteURL"])
 
+    def test_system_only_subagent_transcript_is_skipped_without_ls_env(self):
+        sub_transcript = Path(self.tmp.name) / "sub_transcript.jsonl"
+        sub_transcript.write_text(
+            json.dumps({
+                "step_index": 0,
+                "source": "SYSTEM",
+                "type": "SYSTEM_MESSAGE",
+                "content": "Delegated subagent prompt",
+            }) + "\n",
+            encoding="utf-8",
+        )
+        out = self.run_hook({
+            "hookEventName": "Stop",
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": True,
+            "conversationId": "conv-sub-transcript",
+            "transcriptPath": str(sub_transcript),
+            "lastUserInput": "",
+        })
+        self.assertEqual(out, {"decision": "allow"})
+        self.assertFalse(self.state_file.exists())
+
+    def test_branched_conversation_sets_is_branch_flag(self):
+        branch_transcript = Path(self.tmp.name) / "branch_transcript.jsonl"
+        branch_transcript.write_text(
+            json.dumps({
+                "step_index": 42,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "content": "<USER_REQUEST>\nQuick side question from step 42\n</USER_REQUEST>",
+            }) + "\n",
+            encoding="utf-8",
+        )
+        out = self.run_hook({
+            "hookEventName": "Stop",
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": True,
+            "conversationId": "conv-branch-42",
+            "transcriptPath": str(branch_transcript),
+            "lastUserInput": "Quick side question from step 42",
+        })
+        self.assertEqual(out, {"decision": "allow"})
+        st = self.read_state()
+        self.assertTrue(st["recent"][0]["isBranch"])
+
 
 if __name__ == "__main__":
     unittest.main()

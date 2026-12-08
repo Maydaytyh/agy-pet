@@ -8,6 +8,10 @@
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-0-brightgreen)](#技术架构)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
 
+<p align="center">
+  <img src="./assets/agypet-promo.gif" alt="AgyPet 演示" width="800" />
+</p>
+
 > **免责声明**：AgyPet 是社区自研的非官方工具，与 Google 无隶属或背书关系。项目基于 Antigravity 的 Hooks 机制，并读取其 macOS 辅助功能（Accessibility）侧边栏树（及可选本地接口），若未来 Antigravity 客户端 UI 结构变化可能需要同步适配。
 
 在 macOS 上同时跑多个 Antigravity 并行对话时，点击系统右上角的原生通知往往只会把窗口提到前台，而不会切到刚刚完成的那条具体对话。

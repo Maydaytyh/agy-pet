@@ -8,6 +8,10 @@
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-0-brightgreen)](#architecture)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
 
+<p align="center">
+  <img src="./assets/agypet-promo.gif" alt="AgyPet Demo" width="800" />
+</p>
+
 > **Disclaimer:** AgyPet is an unofficial community project and is **not** affiliated with, endorsed by, or supported by Google. It integrates with Google Antigravity's documented Hooks interface and reads Antigravity's macOS Accessibility tree (and optional local `ConversationService` when exposed), which may change in future Antigravity updates.
 
 When running multiple parallel conversations in Google Antigravity on macOS, clicking the native system notification brings the app to the front—but often doesn't jump to the exact conversation that finished.

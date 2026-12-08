@@ -141,6 +141,10 @@ final class AgyPetAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let activeIds = Set(hookState.recent.map { $0.conversationId })
             uiState.titleOverrides = uiState.titleOverrides.filter { activeIds.contains($0.key) }
         }
+        if uiState.ephemeralIds.count > 64 {
+            let keep = uiState.ephemeralIds.sorted { $0.value > $1.value }.prefix(48)
+            uiState.ephemeralIds = Dictionary(uniqueKeysWithValues: keep.map { ($0.key, $0.value) })
+        }
         if let data = try? JSONEncoder().encode(uiState) {
             PetPaths.writePrivateData(data, to: PetPaths.uiStateFile)
         }
@@ -220,7 +224,8 @@ final class AgyPetAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menu.addItem(empty)
         } else {
             let now = Date().timeIntervalSince1970
-            for item in hookState.recent.prefix(8) {
+            let navigable = hookState.recent.filter { uiState.ephemeralIds[$0.conversationId] == nil }
+            for item in navigable.prefix(8) {
                 let isVisible = isItemCurrentlyVisible(item, now: now)
                 let isStaleWorking = item.status == .working && (now - item.timestamp) > workingStaleSeconds
                 let prefix: String
@@ -432,6 +437,14 @@ final class AgyPetAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func isItemCurrentlyVisible(_ item: ConversationItem, now: TimeInterval) -> Bool {
         guard item.visible else { return false }
+        // Hide ephemeral /btw side-conversations confirmed absent from Antigravity's sidebar
+        if uiState.ephemeralIds[item.conversationId] != nil {
+            return false
+        }
+        // While Accessibility is active, hold unverified branched chats briefly until sidebar check confirms /fork vs /btw
+        if item.isBranch && AntigravityJumper.isAccessibilityGranted() && uiState.titleOverrides[item.conversationId] == nil {
+            return false
+        }
         let dismissedAt = uiState.dismissed[item.conversationId] ?? 0
         if dismissedAt >= item.timestamp {
             return false
@@ -589,6 +602,11 @@ final class AgyPetAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         enrichVisibleTitlesFromSidebar()
 
         if isNewCompletion {
+            // Do not celebrate ephemeral /btw side-conversations
+            if let newest = hookState.recent.first,
+               newest.isBranch && uiState.titleOverrides[newest.conversationId] == nil && AntigravityJumper.isAccessibilityGranted() {
+                return
+            }
             petView.triggerCelebrate()
             if soundEnabled {
                 let isErr = hookState.recent.first?.status == .error
@@ -602,20 +620,48 @@ final class AgyPetAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func enrichVisibleTitlesFromSidebar() {
-        let visibleIds = currentVisiblePills().map { $0.conversationId }
-        guard !visibleIds.isEmpty else { return }
-        AntigravityJumper.lookupSidebarTitlesCoalesced(for: visibleIds) { [weak self] titles in
+        let now = Date().timeIntervalSince1970
+        let candidateIds = hookState.recent
+            .filter { item in
+                item.visible
+                    && uiState.ephemeralIds[item.conversationId] == nil
+                    && (uiState.dismissed[item.conversationId] ?? 0) < item.timestamp
+                    && !(item.status == .working && (now - item.timestamp) > workingStaleSeconds)
+            }
+            .prefix(8)
+            .map { $0.conversationId }
+        guard !candidateIds.isEmpty else { return }
+
+        AntigravityJumper.lookupSidebarTitlesCoalesced(for: candidateIds) { [weak self] titles, totalSidebarLinks in
             guard let self = self else { return }
             var changed = false
+
             for (cid, realTitle) in titles {
                 if self.uiState.titleOverrides[cid] != realTitle {
                     self.uiState.titleOverrides[cid] = realTitle
                     changed = true
                 }
+                if self.uiState.ephemeralIds.removeValue(forKey: cid) != nil {
+                    changed = true
+                }
             }
+
+            // If sidebar is open (totalSidebarLinks > 0), any branched chat NOT in sidebar is an ephemeral /btw side-question
+            if totalSidebarLinks > 0 {
+                let nowTs = Date().timeIntervalSince1970
+                for item in self.hookState.recent where item.isBranch && item.visible {
+                    if titles[item.conversationId] == nil && candidateIds.contains(item.conversationId) {
+                        if self.uiState.ephemeralIds[item.conversationId] == nil {
+                            self.uiState.ephemeralIds[item.conversationId] = nowTs
+                            changed = true
+                        }
+                    }
+                }
+            }
+
             if changed {
                 self.saveUIState()
-                self.refreshTrayUI()
+                self.syncPetMood()
             }
         }
     }

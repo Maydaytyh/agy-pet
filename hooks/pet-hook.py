@@ -146,13 +146,19 @@ def get_conversation_meta(conversation_id: str, timeout: float = 1.0) -> dict:
         return {}
 
 
-def extract_first_user_prompt(transcript_path: str) -> str:
-    """Read the first real user prompt from transcript.jsonl for a stable title & unique query."""
+def inspect_transcript(transcript_path: str) -> tuple:
+    """Inspect transcript.jsonl to detect subagents, branched chats, and first user prompt.
+
+    Returns (first_user_prompt, is_subagent, is_branch).
+    - Subagent conversations start with source='SYSTEM' / type='SYSTEM_MESSAGE' and have no USER_INPUT.
+    - Branched conversations (/btw ephemeral side-questions or /fork) start at step_index > 0.
+    """
     if not transcript_path:
-        return ""
+        return "", False, False
     p = Path(os.path.expanduser(transcript_path))
     if not p.exists():
-        return ""
+        return "", False, False
+    first_step = None
     try:
         with p.open("r", encoding="utf-8", errors="ignore") as f:
             for _ in range(12):
@@ -163,16 +169,29 @@ def extract_first_user_prompt(transcript_path: str) -> str:
                     obj = json.loads(line)
                 except Exception:
                     continue
-                if isinstance(obj, dict) and obj.get("type") == "USER_INPUT":
+                if not isinstance(obj, dict):
+                    continue
+                if first_step is None:
+                    first_step = obj
+                if obj.get("type") == "USER_INPUT":
                     content = str(obj.get("content") or "")
                     m = re.search(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", content, re.S)
                     text = m.group(1) if m else content
                     text = re.sub(r"@\[[^\]]+\]\s*", "", text).strip()
+                    step_idx = obj.get("step_index")
+                    is_branch = isinstance(step_idx, int) and step_idx > 0
                     if text:
-                        return text
+                        return text, False, is_branch
     except Exception:
         pass
-    return ""
+
+    # If the first step is SYSTEM / SYSTEM_MESSAGE and no USER_INPUT was found, it's a subagent
+    if isinstance(first_step, dict):
+        src = str(first_step.get("source") or "")
+        typ = str(first_step.get("type") or "")
+        if src == "SYSTEM" or typ == "SYSTEM_MESSAGE":
+            return "", True, False
+    return "", False, False
 
 
 def clean_display(text: str, limit: int = 44) -> str:
@@ -236,10 +255,9 @@ def build_remote_url(conversation_id: str) -> str:
     return ""
 
 
-def resolve_title_and_query(payload: dict, meta: dict, existing: dict = None) -> tuple:
+def resolve_title_and_query(payload: dict, meta: dict, first_prompt: str, existing: dict = None) -> tuple:
     annotations_title = ((meta.get("annotations") or {}).get("title") or "").strip()
     state_summary = ((meta.get("state") or {}).get("summary") or "").strip()
-    first_prompt = extract_first_user_prompt(payload.get("transcriptPath", ""))
     last_input = re.sub(r"@\[[^\]]+\]\s*", "", (payload.get("lastUserInput") or "")).strip()
 
     raw_title = annotations_title or first_prompt or state_summary or last_input or "Antigravity Session"
@@ -279,15 +297,19 @@ def handle_pre_invocation(payload: dict) -> None:
     ):
         return
 
-    # Perform any network / transcript I/O strictly OUTSIDE the file lock
+    # Perform transcript inspection & optional local LS lookup strictly OUTSIDE the file lock
+    first_prompt, is_subagent, is_branch = inspect_transcript(payload.get("transcriptPath", ""))
+    last_input = str(payload.get("lastUserInput") or "").strip()
+    if is_subagent or (not first_prompt and not last_input):
+        return
+
     meta = get_conversation_meta(conversation_id, timeout=0.6)
     parent_id = (meta.get("metadata") or {}).get("parentConversationId", "")
     if parent_id:
         return
 
-    last_input = str(payload.get("lastUserInput") or "").strip()
     project = project_name_from_payload(payload)
-    title, query = resolve_title_and_query(payload, meta, quick_existing)
+    title, query = resolve_title_and_query(payload, meta, first_prompt, quick_existing)
     remote_url = build_remote_url(conversation_id) or None
     now = time.time()
 
@@ -315,6 +337,7 @@ def handle_pre_invocation(payload: dict) -> None:
             "timestamp": now,
             "unread": False,
             "visible": True,
+            "isBranch": is_branch,
             "remoteURL": remote_url,
         }
 
@@ -353,13 +376,17 @@ def handle_stop(payload: dict) -> None:
         return
 
     # Network & transcript reads happen outside the file lock
+    first_prompt, is_subagent, is_branch = inspect_transcript(payload.get("transcriptPath", ""))
+    last_input = str(payload.get("lastUserInput") or "").strip()
+    if is_subagent or (not first_prompt and not last_input):
+        return
+
     meta = get_conversation_meta(conversation_id, timeout=1.2)
     parent_id = (meta.get("metadata") or {}).get("parentConversationId", "")
     if parent_id:
         return
 
     project = project_name_from_payload(payload)
-    last_input = str(payload.get("lastUserInput") or "").strip()
     status = "error" if reason == "ERROR" else "done"
     remote_url = build_remote_url(conversation_id) or None
 
@@ -369,7 +396,7 @@ def handle_stop(payload: dict) -> None:
         state = ensure_state_shape(load_json_dict(STATE_FILE, default_state()))
         recent = state["recent"]
         existing = next((i for i in recent if i.get("conversationId") == conversation_id), None)
-        title, query = resolve_title_and_query(payload, meta, existing)
+        title, query = resolve_title_and_query(payload, meta, first_prompt, existing)
 
         entry = {
             "conversationId": conversation_id,
@@ -381,6 +408,7 @@ def handle_stop(payload: dict) -> None:
             "timestamp": now,
             "unread": True,
             "visible": True,
+            "isBranch": is_branch,
             "remoteURL": remote_url,
         }
 

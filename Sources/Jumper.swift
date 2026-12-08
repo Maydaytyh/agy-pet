@@ -142,7 +142,10 @@ enum AntigravityJumper {
         return true
     }
 
-    static func lookupSidebarTitlesCoalesced(for conversationIds: [String], completion: @escaping ([String: String]) -> Void) {
+    static func lookupSidebarTitlesCoalesced(
+        for conversationIds: [String],
+        completion: @escaping (_ titles: [String: String], _ totalSidebarLinks: Int) -> Void
+    ) {
         let wanted = Set(conversationIds.filter { !$0.isEmpty })
         guard !wanted.isEmpty,
               AXIsProcessTrusted(),
@@ -156,23 +159,20 @@ enum AntigravityJumper {
         let pid = app.processIdentifier
         enrichQueue.async {
             var found: [String: String] = [:]
+            var totalLinks = 0
             scanSidebarLinks(pid: pid) { node, _, cid in
+                totalLinks += 1
                 if wanted.contains(cid) {
                     let title = axText(of: node)
                     if !title.isEmpty {
                         found[cid] = title
-                    }
-                    if found.count == wanted.count {
-                        return false
                     }
                 }
                 return true
             }
             DispatchQueue.main.async {
                 isEnrichQueuedOnMain = false
-                if !found.isEmpty {
-                    completion(found)
-                }
+                completion(found, totalLinks)
             }
         }
     }
