@@ -21,24 +21,43 @@ if [[ "${INSTALL_APP}" != *.app ]]; then
   exit 1
 fi
 
+if ! /usr/bin/xcode-select -p >/dev/null 2>&1; then
+  echo "Error: AgyPet's hook requires /usr/bin/python3 from Xcode Command Line Tools." >&2
+  echo "       Install it with: xcode-select --install" >&2
+  exit 1
+fi
+
 mkdir -p "$(dirname "${INSTALL_APP}")" "${HOOK_DIR}"
 
-echo "==> Stopping existing AgyPet (if running)..."
-pkill -x AgyPet 2>/dev/null || true
-sleep 0.25
+STAGED_APP=""
+TMP_STAGE=""
+cleanup() {
+  if [[ -n "${TMP_STAGE}" ]]; then
+    rm -rf "${TMP_STAGE}"
+  fi
+}
+trap cleanup EXIT
 
 if [[ -n "${PREBUILT_APP}" ]]; then
   if [[ ! -d "${PREBUILT_APP}" ]]; then
     echo "Error: prebuilt app not found at ${PREBUILT_APP}" >&2
     exit 1
   fi
-  echo "==> Installing prebuilt AgyPet.app from ${PREBUILT_APP}..."
-  rm -rf "${INSTALL_APP}"
-  ditto "${PREBUILT_APP}" "${INSTALL_APP}"
+  STAGED_APP="${PREBUILT_APP}"
 else
+  TMP_STAGE="$(mktemp -d)"
+  STAGED_APP="${TMP_STAGE}/AgyPet.app"
   echo "==> Building AgyPet.app from source..."
-  "${ROOT_DIR}/scripts/build.sh" --output "${INSTALL_APP}"
+  "${ROOT_DIR}/scripts/build.sh" --output "${STAGED_APP}"
 fi
+
+echo "==> Stopping existing AgyPet (if running)..."
+pkill -x AgyPet 2>/dev/null || true
+sleep 0.25
+
+echo "==> Installing AgyPet.app to ${INSTALL_APP}..."
+rm -rf "${INSTALL_APP}"
+ditto "${STAGED_APP}" "${INSTALL_APP}"
 
 echo "==> Installing hook script to ${HOOK_SCRIPT}..."
 cp "${ROOT_DIR}/hooks/pet-hook.py" "${HOOK_SCRIPT}"

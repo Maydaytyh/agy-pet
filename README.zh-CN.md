@@ -37,7 +37,7 @@
 
 ### 环境要求
 - macOS 14.0+（已在 Apple Silicon 实测；Intel `x86_64` 在 CI 中编译验证，暂未在物理 Intel 机型实测）
-- 从源码构建需安装 Xcode Command Line Tools（`xcode-select --install`）
+- Xcode Command Line Tools（`xcode-select --install`）—— Hook 与安装脚本依赖其中的 `/usr/bin/python3`，源码构建也需要它
 - [Google Antigravity](https://antigravity.google) 桌面端
 
 ### 方式一：源码一键编译安装（推荐）
@@ -58,11 +58,11 @@ make install
 
 由于 CI 预编译产物目前采用 ad-hoc 签名（未经 Apple Developer ID 公证）：
 1. 从 [Releases](https://github.com/Maydaytyh/agy-pet/releases) 下载并解压 `AgyPet-v*-macOS-universal.zip`；
-2. 确认压缩包来源可靠后，移除浏览器下载隔离属性：
+2. 确认压缩包来源可靠后，移除整个解压目录的浏览器下载隔离属性：
    ```bash
-   xattr -dr com.apple.quarantine ./AgyPet/AgyPet.app
+   xattr -dr com.apple.quarantine ./AgyPet
    ```
-3. 无需 Xcode CLT，直接安装预编译 `.app` 与 Hook：
+3. 无需编译直接安装预编译 `.app` 与 Hook（仍需 Xcode CLT 提供的 `/usr/bin/python3`）：
    ```bash
    ./AgyPet/scripts/install.sh --from-app ./AgyPet/AgyPet.app
    ```
@@ -156,7 +156,7 @@ make uninstall    # 注销登录项、停止桌宠并干净移除应用与 Hook 
 
 - **小猫下方不出现胶囊**：检查 `~/.gemini/config/hooks.json` 中是否存在 `"agy-pet"`，并在 Antigravity 发一条消息后查看 `cat ~/.gemini/config/hooks/pet-state.json`。
 - **点击胶囊提示需要辅助功能权限**：确认 **系统设置 → 隐私与安全性 → 辅助功能** 中已勾选 `AgyPet.app`；若刚覆盖升级过 ad-hoc 构建，删掉旧条目重新拖入并重启。
-- **点击没有切到会话**：保持 Antigravity 左侧边栏展开可走零弹窗精确直达；侧边栏收起时走 `Cmd + K` 兜底（需已授权辅助功能且 Antigravity 处于前台）。
+- **点击没有切到会话**：保持 Antigravity 左侧边栏展开可走零弹窗精确直达；侧边栏收起时走 `Cmd + K` 兜底（需已授权辅助功能、QWERTY 键位布局且 Antigravity 处于前台）。
 
 ---
 

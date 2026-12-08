@@ -37,7 +37,7 @@ When running multiple parallel conversations in Google Antigravity on macOS, cli
 
 ### Requirements
 - macOS 14.0+ (Tested on Apple Silicon; Intel `x86_64` is compiled in CI but currently untested on physical Intel hardware)
-- Xcode Command Line Tools (`xcode-select --install`) for building from source
+- Xcode Command Line Tools (`xcode-select --install`) — required for `/usr/bin/python3` (used by the hook and installer) and for building from source
 - [Google Antigravity](https://antigravity.google) Desktop App
 
 ### Option A: Build & Install from Source (Recommended)
@@ -58,11 +58,11 @@ What `make install` does:
 
 Because prebuilt CI releases are currently ad-hoc signed without an Apple Developer ID notarization:
 1. Download and unzip `AgyPet-v*-macOS-universal.zip` from [Releases](https://github.com/Maydaytyh/agy-pet/releases).
-2. Remove the browser quarantine attribute if macOS Gatekeeper blocks launch (verify the release archive comes from this repository before running):
+2. Remove the browser quarantine attribute from the unzipped directory if macOS Gatekeeper blocks launch (verify the release archive comes from this repository before running):
    ```bash
-   xattr -dr com.apple.quarantine ./AgyPet/AgyPet.app
+   xattr -dr com.apple.quarantine ./AgyPet
    ```
-3. Install the prebuilt app and hooks without Xcode CLT:
+3. Install the prebuilt app and hooks without compiling (still requires Xcode CLT for `/usr/bin/python3`):
    ```bash
    ./AgyPet/scripts/install.sh --from-app ./AgyPet/AgyPet.app
    ```
@@ -158,7 +158,7 @@ make uninstall    # Unregister Login Item, stop AgyPet, and remove app + hook en
 
 - **No session pills appear**: Check `~/.gemini/config/hooks.json` contains the `"agy-pet"` entry and inspect `cat ~/.gemini/config/hooks/pet-state.json` after sending a prompt in Antigravity.
 - **Clicking a pill shows the Accessibility prompt**: Verify `AgyPet.app` is toggled On under **System Settings → Privacy & Security → Accessibility**. If you upgraded an ad-hoc build, remove the old entry and re-add `AgyPet.app`, then restart it.
-- **Clicking doesn't switch conversations**: Make sure Antigravity's left sidebar is open for zero-modal direct switching; when the sidebar is collapsed, AgyPet uses the `Cmd + K` fallback (which requires Accessibility permission and only runs when Antigravity is frontmost).
+- **Clicking doesn't switch conversations**: Make sure Antigravity's left sidebar is open for zero-modal direct switching; when the sidebar is collapsed, AgyPet uses the `Cmd + K` fallback (requires Accessibility permission, QWERTY keyboard layout keycodes, and Antigravity frontmost).
 
 ---
 

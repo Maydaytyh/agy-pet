@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 // MARK: - Localization (Auto EN / zh-CN)
@@ -159,12 +160,15 @@ enum PetPaths {
 
     static func writePrivateData(_ data: Data, to url: URL) {
         try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let tmp = url.appendingPathExtension("tmp")
+        let tmp = url.deletingLastPathComponent().appendingPathComponent(".\(url.lastPathComponent).\(ProcessInfo.processInfo.processIdentifier).tmp")
         do {
             try data.write(to: tmp, options: [])
             try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: tmp.path)
-            _ = try FileManager.default.replaceItemAt(url, withItemAt: tmp)
-            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+            if Darwin.rename(tmp.path, url.path) != 0 {
+                try? FileManager.default.removeItem(at: tmp)
+            } else {
+                try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+            }
         } catch {
             try? FileManager.default.removeItem(at: tmp)
         }

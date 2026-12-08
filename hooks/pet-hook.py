@@ -121,6 +121,9 @@ def get_conversation_meta(conversation_id: str, timeout: float = 1.0) -> dict:
     csrf = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
     if not ls_addr or not csrf or not conversation_id:
         return {}
+    host = ls_addr.rsplit(":", 1)[0].strip("[]")
+    if host not in ("127.0.0.1", "localhost", "::1"):
+        return {}
     url = f"http://{ls_addr}/product.v1.ConversationService/GetConversation"
     body = json.dumps({"conversationId": conversation_id}).encode("utf-8")
     req = urllib.request.Request(
@@ -134,7 +137,9 @@ def get_conversation_meta(conversation_id: str, timeout: float = 1.0) -> dict:
         },
     )
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        # Bypass system/env proxies so loopback CSRF requests never leave localhost
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(req, timeout=timeout) as resp:
             parsed = json.loads(resp.read().decode("utf-8"))
             return parsed if isinstance(parsed, dict) else {}
     except Exception:
@@ -154,7 +159,10 @@ def extract_first_user_prompt(transcript_path: str) -> str:
                 line = f.readline()
                 if not line:
                     break
-                obj = json.loads(line)
+                try:
+                    obj = json.loads(line)
+                except Exception:
+                    continue
                 if isinstance(obj, dict) and obj.get("type") == "USER_INPUT":
                     content = str(obj.get("content") or "")
                     m = re.search(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", content, re.S)

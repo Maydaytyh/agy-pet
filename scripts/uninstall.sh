@@ -61,8 +61,11 @@ rm -f \
   "${HOOK_DIR}/.pet-state.json."*.tmp \
   "${HOOK_DIR}/pet-ui.json" \
   "${HOOK_DIR}/pet-ui.json.tmp" \
+  "${HOOK_DIR}/.pet-ui.json."*.tmp \
   "${HOOK_DIR}/pet-prefs.json" \
   "${HOOK_DIR}/.pet-state.lock"
+
+defaults delete "${BUNDLE_ID}" 2>/dev/null || true
 
 echo ""
 echo "AgyPet uninstalled cleanly."

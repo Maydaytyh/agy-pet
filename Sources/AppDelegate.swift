@@ -455,16 +455,16 @@ final class AgyPetAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func refreshTrayUI() {
+        for sub in trayContainer.subviews {
+            sub.removeFromSuperview()
+        }
+
         guard petVisible else {
             trayPanel.orderOut(nil)
             return
         }
 
         let pills = currentVisiblePills()
-        for sub in trayContainer.subviews {
-            sub.removeFromSuperview()
-        }
-
         if pills.isEmpty {
             trayPanel.orderOut(nil)
             return
@@ -582,7 +582,7 @@ final class AgyPetAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
         hookState = decoded
-        let isNewCompletion = (!initial && decoded.eventSeq != lastHandledSeq)
+        let isNewCompletion = !initial && decoded.eventSeq > 0 && decoded.eventSeq != lastHandledSeq
         lastHandledSeq = decoded.eventSeq
 
         syncPetMood()
@@ -623,10 +623,12 @@ final class AgyPetAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // MARK: - Actions
 
     private func handlePillClick(_ item: ConversationItem) {
-        if item.status != .working {
+        let canOpenDirectly = (AntigravityJumper.validatedRemoteURL(item.remoteURL) != nil)
+            || !NSRunningApplication.runningApplications(withBundleIdentifier: AntigravityJumper.bundleId).isEmpty
+
+        if item.status != .working && canOpenDirectly {
             uiState.dismissed[item.conversationId] = max(Date().timeIntervalSince1970, item.timestamp)
             saveUIState()
-            // Defer view teardown to next RunLoop tick so we never remove the view inside its own mouseUp
             scheduleTrayRefresh()
         }
         petView.triggerCelebrate()
