@@ -63,9 +63,10 @@ enum AntigravityJumper {
         }
 
         let targetId = item?.conversationId ?? ""
-        let targetTitle = (displayTitle ?? item?.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let query = (item?.query ?? targetTitle).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !targetId.isEmpty || !query.isEmpty else { return true }
+        let cleanDisplay = (displayTitle ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let targetTitle = (!cleanDisplay.isEmpty ? cleanDisplay : (item?.title ?? "")).trimmingCharacters(in: .whitespacesAndNewlines)
+        let fallbackQuery = (!cleanDisplay.isEmpty ? cleanDisplay : (item?.query ?? targetTitle)).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !targetId.isEmpty || !fallbackQuery.isEmpty else { return true }
 
         // Never silently overwrite user clipboard when Accessibility is not granted
         guard AXIsProcessTrusted() else {
@@ -76,68 +77,68 @@ enum AntigravityJumper {
         let targetPID = targetApp.processIdentifier
 
         jumpQueue.async {
-            // 1. Zero-modal direct sidebar AXLink press (works across Spaces & all windows; no frontmost wait needed)
-            if !targetId.isEmpty && tryDirectSidebarClickById(pid: targetPID, conversationId: targetId) {
-                return
-            }
-
-            // 2. Zero-modal unique exact sidebar title press (refuses ambiguous duplicate titles)
-            if tryDirectSidebarClickByUniqueExactTitle(pid: targetPID, title: targetTitle) {
-                return
-            }
-
-            // 3. Hardened adaptive Cmd+K fallback (strictly requires frontmost + focus change to new search field)
-            guard !query.isEmpty, wasRunning else { return }
+            var trace: [String] = ["jump cid=\(targetId) title=\(targetTitle)"]
+            defer { logDebug(trace) }
 
             if !wasAlreadyActive {
-                var activated = false
                 for _ in 0..<25 {
-                    if isAntigravityFrontmost() {
-                        activated = true
-                        break
-                    }
+                    if isAntigravityFrontmost() { break }
                     usleep(15_000)
                 }
-                guard activated else { return }
                 usleep(25_000)
             }
 
-            guard isAntigravityFrontmost() else { return }
+            // 1. Zero-modal direct sidebar AXLink press (scrolls into view if off-screen & verifies window title changed)
+            if !targetId.isEmpty {
+                if tryDirectSidebarClickById(pid: targetPID, conversationId: targetId, trace: &trace) {
+                    trace.append("DONE=sidebar_id")
+                    return
+                }
+            } else if tryDirectSidebarClickByUniqueExactTitle(pid: targetPID, title: targetTitle, trace: &trace) {
+                trace.append("DONE=sidebar_title")
+                return
+            }
+
+            // 2. Hardened adaptive Cmd+K fallback (only when conversation is absent from sidebar DOM)
+            trace.append("FALLBACK=cmdk")
+            guard !fallbackQuery.isEmpty, wasRunning, isAntigravityFrontmost() else { return }
 
             let beforeFocus = focusedElement(pid: targetPID)
             let savedPasteboard = savePasteboardSnapshot()
-            writeTransientStringToPasteboard(query)
+            writeTransientStringToPasteboard(fallbackQuery)
             defer {
-                usleep(150_000)
+                usleep(130_000)
                 restorePasteboardSnapshot(savedPasteboard)
             }
 
             guard isAntigravityFrontmost() else { return }
-            sendKey(keyCode: 40, flags: .maskCommand, pid: targetPID) // Cmd + K
+            sendKey(keyCode: 40, flags: .maskCommand) // Cmd + K
 
-            // Require focus to move to a NEW text input element (prevents pasting into an already-focused chat/editor)
-            var paletteInput: AXUIElement?
-            usleep(25_000)
-            for _ in 0..<20 {
+            // Wait until focus moves away from the previous element into the newly opened Cmd+K palette.
+            // Note: Electron's palette reports focus as AXTextField, AXComboBox, AXSearchField, or AXStaticText/AXGroup.
+            var paletteFocused = false
+            usleep(20_000)
+            for _ in 0..<24 {
                 guard isAntigravityFrontmost() else { return }
-                if let f = focusedElement(pid: targetPID), isTextRole(f),
+                if let f = focusedElement(pid: targetPID),
+                   isPaletteFocusRole(f),
                    beforeFocus.map({ !CFEqual($0, f) }) ?? true {
-                    paletteInput = f
+                    paletteFocused = true
                     break
                 }
-                usleep(12_000)
+                usleep(10_000)
             }
 
-            guard let palette = paletteInput, isAntigravityFrontmost() else { return }
-            sendKey(keyCode: 9, flags: .maskCommand, pid: targetPID) // Cmd + V
+            guard paletteFocused, isAntigravityFrontmost() else { return }
+            sendKey(keyCode: 9, flags: .maskCommand) // Cmd + V
 
-            usleep(180_000)
-            guard isAntigravityFrontmost(),
-                  let currentFocus = focusedElement(pid: targetPID),
-                  CFEqual(currentFocus, palette) else {
+            usleep(115_000)
+            guard isAntigravityFrontmost() else { return }
+            // Ensure focus did not bounce back to the original chat/editor element before pressing Return
+            if let before = beforeFocus, let current = focusedElement(pid: targetPID), CFEqual(before, current) {
                 return
             }
-            sendKey(keyCode: 36, flags: [], pid: targetPID) // Return
+            sendKey(keyCode: 36, flags: []) // Return
         }
         return true
     }
@@ -233,6 +234,13 @@ enum AntigravityJumper {
 
     // MARK: - Frontmost & AX Helpers (Safe CF Type Checks + Timeout)
 
+    private static func logDebug(_ lines: [String]) {
+        let flag = PetPaths.hooksDir.appendingPathComponent(".debug")
+        guard FileManager.default.fileExists(atPath: flag.path) else { return }
+        let out = PetPaths.hooksDir.appendingPathComponent("pet-jump.log")
+        try? (lines.joined(separator: "\n") + "\n").write(to: out, atomically: true, encoding: .utf8)
+    }
+
     private static func isAntigravityFrontmost() -> Bool {
         var front = false
         if Thread.isMainThread {
@@ -278,38 +286,79 @@ enum AntigravityJumper {
         return cid.isEmpty ? nil : cid
     }
 
-    private static func tryDirectSidebarClickById(pid: pid_t, conversationId: String) -> Bool {
+    private static func pressAndVerifySidebarLink(_ link: AXUIElement, in window: AXUIElement, trace: inout [String]) -> Bool {
+        let linkTitle = axText(of: link).trimmingCharacters(in: .whitespacesAndNewlines)
+        let titlePrefix = String(linkTitle.prefix(16)).lowercased()
+        let winTitleBefore = axText(of: window)
+        let fBefore = axFrame(of: link)
+        trace.append("hit link=\(linkTitle) f=\(fBefore.map { "\(Int($0.minX)),\(Int($0.minY)),\(Int($0.width))x\(Int($0.height))" } ?? "nil") winBefore=\(winTitleBefore.prefix(32))")
+
+        AXUIElementPerformAction(window, kAXRaiseAction as CFString)
+
+        if !titlePrefix.isEmpty && winTitleBefore.lowercased().contains(titlePrefix) {
+            trace.append("alreadyOnTarget")
+            return true
+        }
+
+        if let f = fBefore, f.height < 6 {
+            let sr = AXUIElementPerformAction(link, "AXScrollToVisible" as CFString)
+            usleep(80_000)
+            let fAfter = axFrame(of: link)
+            trace.append("scroll=\(sr.rawValue) fAfter=\(fAfter.map { "\(Int($0.minX)),\(Int($0.minY)),\(Int($0.width))x\(Int($0.height))" } ?? "nil")")
+        }
+
+        let pr = AXUIElementPerformAction(link, kAXPressAction as CFString)
+        let pressed = (pr == .success) || performPressOnSelfOrAncestor(link)
+        trace.append("press=\(pr.rawValue) ok=\(pressed)")
+        guard pressed else { return false }
+
+        for _ in 0..<12 {
+            usleep(20_000)
+            let winTitleNow = axText(of: window)
+            if winTitleNow != winTitleBefore {
+                trace.append("winNow=\(winTitleNow.prefix(32))")
+                return true
+            }
+            if !titlePrefix.isEmpty && winTitleNow.lowercased().contains(titlePrefix) {
+                return true
+            }
+        }
+        trace.append("winUnchanged=\(axText(of: window).prefix(32))")
+        return false
+    }
+
+    private static func tryDirectSidebarClickById(pid: pid_t, conversationId: String, trace: inout [String]) -> Bool {
         var matched: (AXUIElement, AXUIElement)?
+        var seen = 0
         scanSidebarLinks(pid: pid) { node, window, cid in
+            seen += 1
             if cid == conversationId {
                 matched = (node, window)
                 return false
             }
             return true
         }
+        trace.append("byId seen=\(seen) found=\(matched != nil)")
         if let (link, window) = matched {
-            AXUIElementPerformAction(window, kAXRaiseAction as CFString)
-            return AXUIElementPerformAction(link, kAXPressAction as CFString) == .success
-                || performPressOnSelfOrAncestor(link)
+            return pressAndVerifySidebarLink(link, in: window, trace: &trace)
         }
         return false
     }
 
-    private static func tryDirectSidebarClickByUniqueExactTitle(pid: pid_t, title: String) -> Bool {
+    private static func tryDirectSidebarClickByUniqueExactTitle(pid: pid_t, title: String, trace: inout [String]) -> Bool {
         let needle = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard needle.count >= 3 else { return false }
         var matches: [(AXUIElement, AXUIElement)] = []
         scanSidebarLinks(pid: pid) { node, window, _ in
             if axText(of: node).lowercased() == needle {
                 matches.append((node, window))
-                if matches.count > 1 { return false } // Ambiguous duplicate title: refuse to guess
+                if matches.count > 1 { return false }
             }
             return true
         }
+        trace.append("byTitle matches=\(matches.count)")
         guard matches.count == 1, let (link, window) = matches.first else { return false }
-        AXUIElementPerformAction(window, kAXRaiseAction as CFString)
-        return AXUIElementPerformAction(link, kAXPressAction as CFString) == .success
-            || performPressOnSelfOrAncestor(link)
+        return pressAndVerifySidebarLink(link, in: window, trace: &trace)
     }
 
     private static func allAppWindows(appElem: AXUIElement) -> [AXUIElement] {
@@ -331,6 +380,40 @@ enum AntigravityJumper {
         return ordered
     }
 
+    private static func findSidebarContainer(in window: AXUIElement, winPos: CGPoint, winSize: CGSize) -> AXUIElement? {
+        var queue: [AXUIElement] = [window]
+        var idx = 0
+        let maxProbe = 250
+        while idx < queue.count && idx < maxProbe {
+            let node = queue[idx]
+            idx += 1
+
+            if idx > 1 {
+                let txt = axText(of: node).lowercased()
+                if let f = axFrame(of: node),
+                   f.minX <= winPos.x + 24,
+                   f.width >= 150 && f.width <= 420,
+                   f.height >= winSize.height * 0.55 {
+                    if txt == "侧边栏" || txt == "sidebar" {
+                        return node
+                    }
+                }
+            }
+
+            var childrenRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(node, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+               let children = childrenRef as? [AnyObject] {
+                for rawChild in children {
+                    if queue.count >= maxProbe { break }
+                    if let child = asAXElement(rawChild) {
+                        queue.append(child)
+                    }
+                }
+            }
+        }
+        return nil
+    }
+
     private static func scanSidebarLinks(pid: pid_t, visitor: (AXUIElement, AXUIElement, String) -> Bool) {
         let appElem = makeAppElement(pid: pid)
         let windows = allAppWindows(appElem: appElem)
@@ -343,33 +426,47 @@ enum AntigravityJumper {
                 winPos = f.origin
                 winSize = f.size
             }
-            let sidebarMaxX = winPos.x + min(380.0, winSize.width * 0.36)
 
-            var queue: [AXUIElement] = [window]
+            // Prefer scoping BFS strictly to the dedicated Sidebar container (zero chat-canvas pollution!)
+            let sidebarRoot = findSidebarContainer(in: window, winPos: winPos, winSize: winSize)
+            let scanRoot = sidebarRoot ?? window
+            let sidebarMaxX: CGFloat
+            if let sb = sidebarRoot, let sbFrame = axFrame(of: sb) {
+                sidebarMaxX = sbFrame.maxX + 8
+            } else {
+                sidebarMaxX = winPos.x + min(280.0, winSize.width * 0.30)
+            }
+
+            var queue: [AXUIElement] = [scanRoot]
             var idx = 0
-            let maxNodes = 2600
+            let maxNodes = 25_000
 
             while idx < queue.count && idx < maxNodes {
                 let node = queue[idx]
                 idx += 1
 
-                if idx > 1, let f = axFrame(of: node), f.minX > sidebarMaxX && f.width > 40 {
+                if sidebarRoot == nil, idx > 1, let f = axFrame(of: node), f.minX >= sidebarMaxX && f.width > 20 {
                     continue
                 }
 
                 var roleRef: CFTypeRef?
                 AXUIElementCopyAttributeValue(node, kAXRoleAttribute as CFString, &roleRef)
-                if let role = roleRef as? String, role == "AXLink" {
-                    var urlRef: CFTypeRef?
-                    if AXUIElementCopyAttributeValue(node, kAXURLAttribute as CFString, &urlRef) == .success,
-                       let u = urlRef {
-                        let urlStr = (u as? URL)?.absoluteString ?? String(describing: u)
-                        if let cid = extractConversationId(from: urlStr) {
-                            if !visitor(node, window, cid) {
-                                return
+                if let role = roleRef as? String {
+                    if role == "AXLink" {
+                        var urlRef: CFTypeRef?
+                        if AXUIElementCopyAttributeValue(node, kAXURLAttribute as CFString, &urlRef) == .success,
+                           let u = urlRef {
+                            let urlStr = (u as? URL)?.absoluteString ?? String(describing: u)
+                            if let cid = extractConversationId(from: urlStr) {
+                                if !visitor(node, window, cid) {
+                                    return
+                                }
+                                continue
                             }
-                            continue
                         }
+                    } else if role == kAXStaticTextRole || role == kAXImageRole || role == kAXButtonRole {
+                        // Leaf elements inside sidebar rows never contain nested conversation AXLinks
+                        continue
                     }
                 }
 
@@ -396,11 +493,16 @@ enum AntigravityJumper {
         return asAXElement(focusedRef)
     }
 
-    private static func isTextRole(_ elem: AXUIElement) -> Bool {
+    private static func isPaletteFocusRole(_ elem: AXUIElement) -> Bool {
         var roleRef: CFTypeRef?
         if AXUIElementCopyAttributeValue(elem, kAXRoleAttribute as CFString, &roleRef) == .success,
            let role = roleRef as? String {
-            return role == kAXTextFieldRole || role == kAXTextAreaRole || role == "AXSearchField" || role == kAXComboBoxRole
+            return role == kAXTextFieldRole
+                || role == "AXSearchField"
+                || role == kAXComboBoxRole
+                || role == kAXStaticTextRole
+                || role == kAXGroupRole
+                || role == kAXListRole
         }
         return false
     }
@@ -456,14 +558,14 @@ enum AntigravityJumper {
         return false
     }
 
-    private static func sendKey(keyCode: CGKeyCode, flags: CGEventFlags, pid: pid_t) {
+    private static func sendKey(keyCode: CGKeyCode, flags: CGEventFlags) {
         let src = CGEventSource(stateID: .hidSystemState)
         if let down = CGEvent(keyboardEventSource: src, virtualKey: keyCode, keyDown: true),
            let up = CGEvent(keyboardEventSource: src, virtualKey: keyCode, keyDown: false) {
             down.flags = flags
             up.flags = flags
-            down.postToPid(pid)
-            up.postToPid(pid)
+            down.post(tap: .cgAnnotatedSessionEventTap)
+            up.post(tap: .cgAnnotatedSessionEventTap)
         }
     }
 }
