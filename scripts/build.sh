@@ -4,7 +4,9 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_DIR="${ROOT_DIR}/dist/AgyPet.app"
 BUNDLE_ID="${AGYPET_BUNDLE_ID:-io.github.agypet.app}"
-VERSION="${AGYPET_VERSION:-1.0.0}"
+RAW_VERSION="${AGYPET_VERSION:-0.1.0}"
+VERSION="${RAW_VERSION#v}"
+BUILD_NUMBER="${GITHUB_RUN_NUMBER:-1}"
 ARCH="${AGYPET_ARCH:-$(uname -m)}"
 SIGN_IDENTITY="${AGYPET_SIGN_IDENTITY:-AgyPet Local Dev}"
 
@@ -18,6 +20,15 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+# Safety guard before rm -rf
+if [[ "${APP_DIR}" != *.app ]]; then
+  echo "Error: --output path must end with .app (got: ${APP_DIR})" >&2
+  exit 1
+fi
+
+TMP_WORK="$(mktemp -d)"
+trap 'rm -rf "${TMP_WORK}"' EXIT
+
 CONTENTS="${APP_DIR}/Contents"
 MACOS="${CONTENTS}/MacOS"
 RESOURCES="${CONTENTS}/Resources"
@@ -25,14 +36,13 @@ RESOURCES="${CONTENTS}/Resources"
 rm -rf "${APP_DIR}"
 mkdir -p "${MACOS}" "${RESOURCES}"
 
-SOURCES=(
-  "${ROOT_DIR}/Sources/Models.swift"
-  "${ROOT_DIR}/Sources/Jumper.swift"
-  "${ROOT_DIR}/Sources/PetView.swift"
-  "${ROOT_DIR}/Sources/SessionPillView.swift"
-  "${ROOT_DIR}/Sources/AppDelegate.swift"
-  "${ROOT_DIR}/Sources/main.swift"
-)
+shopt -s nullglob
+SOURCES=("${ROOT_DIR}/Sources/"*.swift)
+shopt -u nullglob
+if [[ ${#SOURCES[@]} -eq 0 ]]; then
+  echo "Error: no Swift source files found under ${ROOT_DIR}/Sources" >&2
+  exit 1
+fi
 
 FRAMEWORKS=(-framework Cocoa -framework ApplicationServices -framework ServiceManagement)
 
@@ -46,22 +56,22 @@ compile_arch() {
 }
 
 if [[ "${ARCH}" == "universal" ]]; then
-  TMP_BUILD="$(mktemp -d)"
-  trap 'rm -rf "${TMP_BUILD}"' EXIT
-  compile_arch "arm64" "${TMP_BUILD}/AgyPet-arm64"
-  compile_arch "x86_64" "${TMP_BUILD}/AgyPet-x86_64"
-  lipo -create "${TMP_BUILD}/AgyPet-arm64" "${TMP_BUILD}/AgyPet-x86_64" -output "${MACOS}/AgyPet"
+  compile_arch "arm64" "${TMP_WORK}/AgyPet-arm64"
+  compile_arch "x86_64" "${TMP_WORK}/AgyPet-x86_64"
+  lipo -create "${TMP_WORK}/AgyPet-arm64" "${TMP_WORK}/AgyPet-x86_64" -output "${MACOS}/AgyPet"
 else
   compile_arch "${ARCH}" "${MACOS}/AgyPet"
 fi
 
 # Procedurally generate AppIcon.icns
-TMP_ICON="$(mktemp -d)"
-ICONSET="${TMP_ICON}/AppIcon.iconset"
-if /usr/bin/swift "${ROOT_DIR}/scripts/generate-icon.swift" "${ICONSET}" 2>/dev/null; then
-  iconutil -c icns "${ICONSET}" -o "${RESOURCES}/AppIcon.icns" 2>/dev/null || true
+ICONSET="${TMP_WORK}/AppIcon.iconset"
+if /usr/bin/swift "${ROOT_DIR}/scripts/generate-icon.swift" "${ICONSET}"; then
+  if ! iconutil -c icns "${ICONSET}" -o "${RESOURCES}/AppIcon.icns"; then
+    echo "Warning: iconutil failed to generate AppIcon.icns" >&2
+  fi
+else
+  echo "Warning: generate-icon.swift failed; continuing without custom AppIcon.icns" >&2
 fi
-rm -rf "${TMP_ICON}"
 
 cat > "${CONTENTS}/Info.plist" << EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -87,7 +97,7 @@ cat > "${CONTENTS}/Info.plist" << EOF
     <key>CFBundleShortVersionString</key>
     <string>${VERSION}</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>${BUILD_NUMBER}</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>LSUIElement</key>
@@ -98,14 +108,14 @@ cat > "${CONTENTS}/Info.plist" << EOF
 </plist>
 EOF
 
-# Sign with configured/local identity if available; otherwise fall back to ad-hoc signing
+# Sign bundle without deprecated --deep flag
 if [[ "${SIGN_IDENTITY}" != "-" ]] && security find-identity -v -p codesigning 2>/dev/null | grep -Fq "\"${SIGN_IDENTITY}\""; then
-  codesign --force --deep --sign "${SIGN_IDENTITY}" --identifier "${BUNDLE_ID}" "${APP_DIR}"
+  codesign --force --sign "${SIGN_IDENTITY}" --identifier "${BUNDLE_ID}" "${APP_DIR}"
   echo "Signed with identity: ${SIGN_IDENTITY} (${BUNDLE_ID})"
 else
-  codesign --force --deep --sign - --identifier "${BUNDLE_ID}" "${APP_DIR}"
+  codesign --force --sign - --identifier "${BUNDLE_ID}" "${APP_DIR}"
   echo "Signed ad-hoc (${BUNDLE_ID}). Tip: run ./scripts/setup-signing.sh for persistent Accessibility across rebuilds."
 fi
 
-echo "Built ${APP_DIR} (${ARCH}) successfully."
+echo "Built ${APP_DIR} (${ARCH}, v${VERSION} build ${BUILD_NUMBER}) successfully."
 ls -lh "${MACOS}/AgyPet"

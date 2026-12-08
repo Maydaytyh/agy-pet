@@ -5,6 +5,11 @@ import ApplicationServices
 
 enum AntigravityJumper {
     static let bundleId = "com.google.antigravity"
+    static let allowedRemoteHosts: Set<String> = ["antigravity.google.com"]
+
+    private static let axQueue = DispatchQueue(label: "io.github.agypet.ax", qos: .userInteractive)
+    private static var axEnabledPIDs: Set<pid_t> = []
+    private static var isEnrichScanning = false
 
     static func isAccessibilityGranted() -> Bool {
         return AXIsProcessTrusted()
@@ -20,132 +25,251 @@ enum AntigravityJumper {
         }
     }
 
+    static func validatedRemoteURL(_ raw: String?) -> URL? {
+        guard let str = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !str.isEmpty,
+              let url = URL(string: str),
+              url.scheme?.lowercased() == "https",
+              let host = url.host?.lowercased(),
+              allowedRemoteHosts.contains(host) else {
+            return nil
+        }
+        return url
+    }
+
     /// Jumps to the target conversation:
-    /// 1. Remote Control URL (if user configured one)
+    /// 1. Validated HTTPS Remote Control URL (if user configured one)
     /// 2. Zero-modal direct Accessibility press on the exact `/c/<conversationId>` AXLink in Antigravity's sidebar
-    /// 3. Direct sidebar title match via AX
-    /// 4. Adaptive Cmd+K search fallback (when sidebar is collapsed or conversation is hidden)
-    static func jump(to item: ConversationItem?) -> Bool {
-        if let urlStr = item?.remoteURL, !urlStr.isEmpty, let url = URL(string: urlStr) {
-            NSWorkspace.shared.open(url)
+    /// 3. Unique exact sidebar title match via AX
+    /// 4. Hardened adaptive Cmd+K search fallback (only when Antigravity is verified frontmost and search box is focused)
+    static func jump(to item: ConversationItem?, displayTitle: String? = nil) -> Bool {
+        if let remoteURL = validatedRemoteURL(item?.remoteURL) {
+            NSWorkspace.shared.open(remoteURL)
             return true
         }
 
+        let existingApp = NSRunningApplication.runningApplications(withBundleIdentifier: bundleId).first
+        let wasRunning = (existingApp != nil)
         let wasAlreadyActive = NSWorkspace.shared.frontmostApplication?.bundleIdentifier == bundleId
-        if let app = NSRunningApplication.runningApplications(withBundleIdentifier: bundleId).first {
+
+        if let app = existingApp {
             app.activate(options: [.activateAllWindows])
         } else if let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleId) {
             NSWorkspace.shared.openApplication(at: appURL, configuration: NSWorkspace.OpenConfiguration())
+            // Cold launch takes several seconds; never inject keystrokes during cold launch
+            return true
         }
 
-        let query = (item?.query ?? item?.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !query.isEmpty else { return true }
+        let targetId = item?.conversationId ?? ""
+        let targetTitle = (displayTitle ?? item?.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let query = (item?.query ?? targetTitle).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !targetId.isEmpty || !query.isEmpty else { return true }
 
+        // Never silently overwrite user clipboard when Accessibility is not granted
         guard AXIsProcessTrusted() else {
-            let pb = NSPasteboard.general
-            pb.clearContents()
-            pb.setString(query, forType: .string)
             return false
         }
 
-        let targetTitle = (item?.title ?? query).trimmingCharacters(in: .whitespacesAndNewlines)
-        let targetId = item?.conversationId ?? ""
+        guard let targetApp = existingApp else { return true }
+        let targetPID = targetApp.processIdentifier
 
-        DispatchQueue.global(qos: .userInteractive).async {
+        axQueue.async {
             if !wasAlreadyActive {
-                for _ in 0..<14 {
-                    if let app = NSRunningApplication.runningApplications(withBundleIdentifier: bundleId).first,
-                       app.isActive {
+                var activated = false
+                for _ in 0..<20 {
+                    if isAntigravityFrontmost() {
+                        activated = true
                         break
                     }
                     usleep(15_000)
                 }
+                guard activated else { return }
                 usleep(20_000)
             }
 
-            if let app = NSRunningApplication.runningApplications(withBundleIdentifier: bundleId).first {
-                if !targetId.isEmpty && tryDirectSidebarClickById(pid: app.processIdentifier, conversationId: targetId) {
-                    return
-                }
-                if tryDirectSidebarClickByTitle(pid: app.processIdentifier, title: targetTitle) {
-                    return
-                }
+            guard isAntigravityFrontmost() else { return }
+
+            // 1. Zero-modal exact conversationId sidebar AXLink press
+            if !targetId.isEmpty && tryDirectSidebarClickById(pid: targetPID, conversationId: targetId) {
+                return
             }
 
-            // Fallback: adaptive Cmd+K palette search
-            var previousClipboard: String?
-            DispatchQueue.main.sync {
-                let pb = NSPasteboard.general
-                previousClipboard = pb.string(forType: .string)
-                pb.clearContents()
-                pb.setString(query, forType: .string)
+            // 2. Zero-modal unique exact sidebar title press (refuses ambiguous duplicate titles)
+            if tryDirectSidebarClickByUniqueExactTitle(pid: targetPID, title: targetTitle) {
+                return
             }
 
-            sendKey(keyCode: 40, flags: .maskCommand) // Cmd + K
+            // 3. Hardened adaptive Cmd+K fallback (strictly guarded; never leaks keys to other apps)
+            guard !query.isEmpty, wasRunning, isAntigravityFrontmost() else { return }
 
-            if let app = NSRunningApplication.runningApplications(withBundleIdentifier: bundleId).first {
-                usleep(20_000)
-                for _ in 0..<14 {
-                    if isTextInputFocused(pid: app.processIdentifier) {
-                        break
-                    }
-                    usleep(10_000)
+            let savedPasteboard = savePasteboardSnapshot()
+            writeTransientStringToPasteboard(query)
+            defer {
+                usleep(150_000)
+                restorePasteboardSnapshot(savedPasteboard)
+            }
+
+            guard isAntigravityFrontmost() else { return }
+            sendKey(keyCode: 40, flags: .maskCommand, pid: targetPID) // Cmd + K
+
+            var searchFocused = false
+            usleep(25_000)
+            for _ in 0..<18 {
+                guard isAntigravityFrontmost() else { return }
+                if isTextInputFocused(pid: targetPID) {
+                    searchFocused = true
+                    break
                 }
-            } else {
-                usleep(55_000)
+                usleep(12_000)
             }
 
-            sendKey(keyCode: 9, flags: .maskCommand)  // Cmd + V
+            // Abort safely if search palette never gained focus
+            guard searchFocused, isAntigravityFrontmost() else { return }
+            sendKey(keyCode: 9, flags: .maskCommand, pid: targetPID) // Cmd + V
+
             usleep(180_000)
-            sendKey(keyCode: 36, flags: [])           // Return
-
-            usleep(150_000)
-            if let prev = previousClipboard {
-                DispatchQueue.main.async {
-                    let pb = NSPasteboard.general
-                    pb.clearContents()
-                    pb.setString(prev, forType: .string)
-                }
-            }
+            guard isAntigravityFrontmost(), isTextInputFocused(pid: targetPID) else { return }
+            sendKey(keyCode: 36, flags: [], pid: targetPID) // Return
         }
         return true
     }
 
-    static func lookupSidebarTitles(for conversationIds: [String]) -> [String: String] {
-        guard !conversationIds.isEmpty,
+    static func lookupSidebarTitlesCoalesced(for conversationIds: [String], completion: @escaping ([String: String]) -> Void) {
+        let wanted = Set(conversationIds.filter { !$0.isEmpty })
+        guard !wanted.isEmpty,
               AXIsProcessTrusted(),
               let app = NSRunningApplication.runningApplications(withBundleIdentifier: bundleId).first else {
-            return [:]
+            return
         }
-        let wanted = Set(conversationIds.filter { !$0.isEmpty })
-        guard !wanted.isEmpty else { return [:] }
+        let pid = app.processIdentifier
+        axQueue.async {
+            guard !isEnrichScanning else { return }
+            isEnrichScanning = true
+            defer { isEnrichScanning = false }
 
-        var found: [String: String] = [:]
-        scanSidebarLinks(pid: app.processIdentifier) { node, urlStr in
-            guard let range = urlStr.range(of: "/c/") else { return true }
-            let tail = String(urlStr[range.upperBound...])
-            let cid = tail.split(whereSeparator: { $0 == "?" || $0 == "#" || $0 == "/" }).first.map(String.init) ?? tail
-            if wanted.contains(cid) {
-                let title = axText(of: node)
-                if !title.isEmpty {
-                    found[cid] = title
+            var found: [String: String] = [:]
+            scanSidebarLinks(pid: pid) { node, cid in
+                if wanted.contains(cid) {
+                    let title = axText(of: node)
+                    if !title.isEmpty {
+                        found[cid] = title
+                    }
+                    if found.count == wanted.count {
+                        return false
+                    }
                 }
-                if found.count == wanted.count {
-                    return false
+                return true
+            }
+            if !found.isEmpty {
+                DispatchQueue.main.async {
+                    completion(found)
                 }
             }
-            return true
         }
-        return found
     }
 
-    // MARK: - Private AX Helpers
+    // MARK: - Pasteboard Full Snapshot (Preserves Images/RTF/Files + Marks Transient/Concealed)
+
+    private struct SavedPasteboardItem {
+        let dataByType: [NSPasteboard.PasteboardType: Data]
+    }
+
+    private static func savePasteboardSnapshot() -> [SavedPasteboardItem] {
+        var snapshot: [SavedPasteboardItem] = []
+        DispatchQueue.main.sync {
+            let pb = NSPasteboard.general
+            for item in pb.pasteboardItems ?? [] {
+                var dict: [NSPasteboard.PasteboardType: Data] = [:]
+                for type in item.types {
+                    if let data = item.data(forType: type) {
+                        dict[type] = data
+                    }
+                }
+                if !dict.isEmpty {
+                    snapshot.append(SavedPasteboardItem(dataByType: dict))
+                }
+            }
+        }
+        return snapshot
+    }
+
+    private static func writeTransientStringToPasteboard(_ text: String) {
+        DispatchQueue.main.sync {
+            let pb = NSPasteboard.general
+            pb.clearContents()
+            let item = NSPasteboardItem()
+            item.setString(text, forType: .string)
+            // Hint clipboard managers & Universal Clipboard to ignore this temporary paste
+            item.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.TransientType"))
+            item.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"))
+            pb.writeObjects([item])
+        }
+    }
+
+    private static func restorePasteboardSnapshot(_ snapshot: [SavedPasteboardItem]) {
+        DispatchQueue.main.async {
+            let pb = NSPasteboard.general
+            pb.clearContents()
+            guard !snapshot.isEmpty else { return }
+            let restored: [NSPasteboardItem] = snapshot.map { saved in
+                let item = NSPasteboardItem()
+                for (type, data) in saved.dataByType {
+                    item.setData(data, forType: type)
+                }
+                return item
+            }
+            pb.writeObjects(restored)
+        }
+    }
+
+    // MARK: - Frontmost & AX Helpers (Safe CF Type Checks + Timeout)
+
+    private static func isAntigravityFrontmost() -> Bool {
+        var front = false
+        if Thread.isMainThread {
+            front = (NSWorkspace.shared.frontmostApplication?.bundleIdentifier == bundleId)
+        } else {
+            DispatchQueue.main.sync {
+                front = (NSWorkspace.shared.frontmostApplication?.bundleIdentifier == bundleId)
+            }
+        }
+        return front
+    }
+
+    private static func makeAppElement(pid: pid_t) -> AXUIElement {
+        let appElem = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appElem, 0.35)
+        if !axEnabledPIDs.contains(pid) {
+            AXUIElementSetAttributeValue(appElem, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+            axEnabledPIDs.insert(pid)
+        }
+        return appElem
+    }
+
+    private static func asAXElement(_ ref: CFTypeRef?) -> AXUIElement? {
+        guard let ref = ref, CFGetTypeID(ref) == AXUIElementGetTypeID() else { return nil }
+        return unsafeBitCast(ref, to: AXUIElement.self)
+    }
+
+    private static func asAXValue(_ ref: CFTypeRef?) -> AXValue? {
+        guard let ref = ref, CFGetTypeID(ref) == AXValueGetTypeID() else { return nil }
+        return unsafeBitCast(ref, to: AXValue.self)
+    }
+
+    static func extractConversationId(from urlStr: String) -> String? {
+        guard let range = urlStr.range(of: "/c/") else { return nil }
+        let tail = String(urlStr[range.upperBound...])
+        guard let segment = tail.split(whereSeparator: { $0 == "?" || $0 == "#" || $0 == "/" }).first else {
+            return nil
+        }
+        let cid = String(segment)
+        return cid.isEmpty ? nil : cid
+    }
 
     private static func tryDirectSidebarClickById(pid: pid_t, conversationId: String) -> Bool {
-        let needle = "/c/\(conversationId)"
         var matched: AXUIElement?
-        scanSidebarLinks(pid: pid) { node, urlStr in
-            if urlStr.contains(needle) {
+        scanSidebarLinks(pid: pid) { node, cid in
+            if cid == conversationId {
                 matched = node
                 return false
             }
@@ -158,49 +282,49 @@ enum AntigravityJumper {
         return false
     }
 
-    private static func tryDirectSidebarClickByTitle(pid: pid_t, title: String) -> Bool {
+    private static func tryDirectSidebarClickByUniqueExactTitle(pid: pid_t, title: String) -> Bool {
         let needle = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard needle.count >= 3 else { return false }
-        var matched: AXUIElement?
+        var matches: [AXUIElement] = []
         scanSidebarLinks(pid: pid) { node, _ in
-            let txt = axText(of: node).lowercased()
-            if !txt.isEmpty && (txt == needle || (needle.count >= 6 && txt.contains(needle))) {
-                matched = node
-                return false
+            if axText(of: node).lowercased() == needle {
+                matches.append(node)
+                if matches.count > 1 { return false } // Ambiguous duplicate title: refuse to guess
             }
             return true
         }
-        if let link = matched {
-            return AXUIElementPerformAction(link, kAXPressAction as CFString) == .success
-                || performPressOnSelfOrAncestor(link)
-        }
-        return false
+        guard matches.count == 1, let link = matches.first else { return false }
+        return AXUIElementPerformAction(link, kAXPressAction as CFString) == .success
+            || performPressOnSelfOrAncestor(link)
     }
 
     private static func scanSidebarLinks(pid: pid_t, visitor: (AXUIElement, String) -> Bool) {
-        let appElem = AXUIElementCreateApplication(pid)
-        AXUIElementSetAttributeValue(appElem, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        let appElem = makeAppElement(pid: pid)
 
         var winRef: CFTypeRef?
-        if AXUIElementCopyAttributeValue(appElem, kAXFocusedWindowAttribute as CFString, &winRef) != .success || winRef == nil {
+        var winElem: AXUIElement?
+        if AXUIElementCopyAttributeValue(appElem, kAXFocusedWindowAttribute as CFString, &winRef) == .success {
+            winElem = asAXElement(winRef)
+        }
+        if winElem == nil {
             var winsRef: CFTypeRef?
             if AXUIElementCopyAttributeValue(appElem, kAXWindowsAttribute as CFString, &winsRef) == .success,
-               let wins = winsRef as? [AXUIElement], let first = wins.first {
-                winRef = first
+               let wins = winsRef as? [AnyObject],
+               let first = wins.first {
+                winElem = asAXElement(first)
             }
         }
-        guard let window = winRef else { return }
-        let winElem = window as! AXUIElement
+        guard let window = winElem else { return }
 
         var winPos = CGPoint.zero
         var winSize = CGSize(width: 1200, height: 800)
-        if let f = axFrame(of: winElem) {
+        if let f = axFrame(of: window) {
             winPos = f.origin
             winSize = f.size
         }
         let sidebarMaxX = winPos.x + min(380.0, winSize.width * 0.36)
 
-        var queue: [AXUIElement] = [winElem]
+        var queue: [AXUIElement] = [window]
         var idx = 0
         let maxNodes = 2600
 
@@ -219,8 +343,8 @@ enum AntigravityJumper {
                 if AXUIElementCopyAttributeValue(node, kAXURLAttribute as CFString, &urlRef) == .success,
                    let u = urlRef {
                     let urlStr = (u as? URL)?.absoluteString ?? String(describing: u)
-                    if urlStr.contains("/c/") {
-                        if !visitor(node, urlStr) {
+                    if let cid = extractConversationId(from: urlStr) {
+                        if !visitor(node, cid) {
                             return
                         }
                         continue
@@ -230,23 +354,24 @@ enum AntigravityJumper {
 
             var childrenRef: CFTypeRef?
             if AXUIElementCopyAttributeValue(node, kAXChildrenAttribute as CFString, &childrenRef) == .success,
-               let children = childrenRef as? [AXUIElement] {
-                for child in children {
+               let children = childrenRef as? [AnyObject] {
+                for rawChild in children {
                     if queue.count >= maxNodes { break }
-                    queue.append(child)
+                    if let child = asAXElement(rawChild) {
+                        queue.append(child)
+                    }
                 }
             }
         }
     }
 
     private static func isTextInputFocused(pid: pid_t) -> Bool {
-        let appElem = AXUIElementCreateApplication(pid)
+        let appElem = makeAppElement(pid: pid)
         var focusedRef: CFTypeRef?
         guard AXUIElementCopyAttributeValue(appElem, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
-              let focused = focusedRef else {
+              let elem = asAXElement(focusedRef) else {
             return false
         }
-        let elem = focused as! AXUIElement
         var roleRef: CFTypeRef?
         if AXUIElementCopyAttributeValue(elem, kAXRoleAttribute as CFString, &roleRef) == .success,
            let role = roleRef as? String {
@@ -272,13 +397,14 @@ enum AntigravityJumper {
         var sizeRef: CFTypeRef?
         guard AXUIElementCopyAttributeValue(elem, kAXPositionAttribute as CFString, &posRef) == .success,
               AXUIElementCopyAttributeValue(elem, kAXSizeAttribute as CFString, &sizeRef) == .success,
-              let p = posRef, let s = sizeRef else {
+              let p = asAXValue(posRef), let s = asAXValue(sizeRef) else {
             return nil
         }
         var pt = CGPoint.zero
         var sz = CGSize.zero
-        AXValueGetValue(p as! AXValue, .cgPoint, &pt)
-        AXValueGetValue(s as! AXValue, .cgSize, &sz)
+        guard AXValueGetValue(p, .cgPoint, &pt), AXValueGetValue(s, .cgSize, &sz) else {
+            return nil
+        }
         return CGRect(origin: pt, size: sz)
     }
 
@@ -296,8 +422,8 @@ enum AntigravityJumper {
             }
             var parentRef: CFTypeRef?
             if AXUIElementCopyAttributeValue(node, kAXParentAttribute as CFString, &parentRef) == .success,
-               let parent = parentRef {
-                current = (parent as! AXUIElement)
+               let parent = asAXElement(parentRef) {
+                current = parent
             } else {
                 break
             }
@@ -305,14 +431,14 @@ enum AntigravityJumper {
         return false
     }
 
-    private static func sendKey(keyCode: CGKeyCode, flags: CGEventFlags) {
+    private static func sendKey(keyCode: CGKeyCode, flags: CGEventFlags, pid: pid_t) {
         let src = CGEventSource(stateID: .hidSystemState)
         if let down = CGEvent(keyboardEventSource: src, virtualKey: keyCode, keyDown: true),
            let up = CGEvent(keyboardEventSource: src, virtualKey: keyCode, keyDown: false) {
             down.flags = flags
             up.flags = flags
-            down.post(tap: .cghidEventTap)
-            up.post(tap: .cghidEventTap)
+            down.postToPid(pid)
+            up.postToPid(pid)
         }
     }
 }

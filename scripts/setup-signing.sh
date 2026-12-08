@@ -3,6 +3,7 @@ set -euo pipefail
 
 # Creates a local 10-year self-signed Code Signing certificate in the user's login keychain
 # so macOS Accessibility permissions persist across local AgyPet rebuilds.
+# To remove it later, run: ./scripts/remove-signing.sh (or `make sign-remove`).
 
 CERT_NAME="${AGYPET_SIGN_IDENTITY:-AgyPet Local Dev}"
 KEYCHAIN="${HOME}/Library/Keychains/login.keychain-db"
@@ -32,32 +33,27 @@ keyUsage         = critical, digitalSignature
 extendedKeyUsage = critical, codeSigning
 EOF
 
-openssl req -x509 -newkey rsa:2048 -nodes \
+/usr/bin/openssl req -x509 -newkey rsa:2048 -nodes \
   -keyout "${TMPDIR_CERT}/key.pem" \
   -out "${TMPDIR_CERT}/cert.pem" \
   -days 3650 \
-  -config "${TMPDIR_CERT}/cert.cnf" 2>/dev/null
+  -config "${TMPDIR_CERT}/cert.cnf"
 
-openssl pkcs12 -export \
+/usr/bin/openssl pkcs12 -export \
   -inkey "${TMPDIR_CERT}/key.pem" \
   -in "${TMPDIR_CERT}/cert.pem" \
   -out "${TMPDIR_CERT}/cert.p12" \
   -passout pass:agypet-temp \
-  -keypbe PBE-SHA1-3DES -certpbe PBE-SHA1-3DES -macalg sha1 2>/dev/null \
-  || openssl pkcs12 -export -legacy \
-     -inkey "${TMPDIR_CERT}/key.pem" \
-     -in "${TMPDIR_CERT}/cert.pem" \
-     -out "${TMPDIR_CERT}/cert.p12" \
-     -passout pass:agypet-temp 2>/dev/null
+  -keypbe PBE-SHA1-3DES -certpbe PBE-SHA1-3DES -macalg sha1
 
 security import "${TMPDIR_CERT}/cert.p12" \
   -k "${KEYCHAIN}" \
   -P "agypet-temp" \
-  -T /usr/bin/codesign \
-  -T /usr/bin/security
+  -T /usr/bin/codesign
 
-echo "Approving code-signing trust (macOS will ask for Touch ID or password)..."
+echo "Approving code-signing trust (macOS will prompt for Touch ID or password)..."
 security add-trusted-cert -r trustRoot -p codeSign -k "${KEYCHAIN}" "${TMPDIR_CERT}/cert.pem"
 
 security find-identity -v -p codesigning "${KEYCHAIN}"
 echo "Done! Future builds will automatically sign with '${CERT_NAME}'."
+echo "Run ./scripts/remove-signing.sh anytime to remove this certificate."

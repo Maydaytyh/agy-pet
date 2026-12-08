@@ -3,7 +3,7 @@ import Cocoa
 // MARK: - Animated Status Icon (Spinner / Checkmark / Error)
 
 final class PillStatusIconView: NSView {
-    var status: String = "working" {
+    var status: SessionStatus = .working {
         didSet {
             updateTimer()
             needsDisplay = true
@@ -23,17 +23,28 @@ final class PillStatusIconView: NSView {
         spinTimer?.invalidate()
     }
 
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil {
+            spinTimer?.invalidate()
+            spinTimer = nil
+        } else {
+            updateTimer()
+        }
+    }
+
     private func updateTimer() {
         spinTimer?.invalidate()
         spinTimer = nil
-        if status == "working" {
-            spinTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
-                guard let self = self else { return }
-                self.angle -= 12.0
-                if self.angle <= -360 { self.angle += 360 }
-                self.needsDisplay = true
-            }
+        guard status == .working, window != nil else { return }
+        let timer = Timer(timeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
+            guard let self = self else { return }
+            self.angle -= 12.0
+            if self.angle <= -360 { self.angle += 360 }
+            self.needsDisplay = true
         }
+        RunLoop.main.add(timer, forMode: .common)
+        spinTimer = timer
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -41,7 +52,8 @@ final class PillStatusIconView: NSView {
         let center = NSPoint(x: bounds.midX, y: bounds.midY)
         let radius = min(bounds.width, bounds.height) / 2 - 2
 
-        if status == "working" {
+        switch status {
+        case .working:
             let bg = NSBezierPath()
             bg.appendArc(withCenter: center, radius: radius, startAngle: 0, endAngle: 360)
             NSColor(calibratedRed: 0.30, green: 0.86, blue: 1.0, alpha: 0.22).setStroke()
@@ -54,7 +66,8 @@ final class PillStatusIconView: NSView {
             arc.lineWidth = 2.3
             arc.lineCapStyle = .round
             arc.stroke()
-        } else if status == "done" {
+
+        case .done:
             let circleRect = NSRect(x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2)
             NSColor(calibratedRed: 0.18, green: 0.80, blue: 0.48, alpha: 1.0).setFill()
             NSBezierPath(ovalIn: circleRect).fill()
@@ -68,7 +81,8 @@ final class PillStatusIconView: NSView {
             check.lineCapStyle = .round
             check.lineJoinStyle = .round
             check.stroke()
-        } else {
+
+        case .error:
             let circleRect = NSRect(x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2)
             NSColor(calibratedRed: 0.96, green: 0.34, blue: 0.32, alpha: 1.0).setFill()
             NSBezierPath(ovalIn: circleRect).fill()
@@ -88,6 +102,7 @@ final class PillStatusIconView: NSView {
 
 final class SessionPillView: NSView {
     let item: ConversationItem
+    let displayTitle: String
     var onClick: ((ConversationItem) -> Void)?
     var onDismiss: ((ConversationItem) -> Void)?
 
@@ -98,16 +113,17 @@ final class SessionPillView: NSView {
     private var trackingRef: NSTrackingArea?
     private var isHovering = false
 
-    init(frame: NSRect, item: ConversationItem) {
+    init(frame: NSRect, item: ConversationItem, displayTitle: String) {
         self.item = item
+        self.displayTitle = displayTitle
         self.effectView = NSVisualEffectView(frame: NSRect(origin: .zero, size: frame.size))
         self.iconView = PillStatusIconView(frame: NSRect(x: 9, y: (frame.height - 20) / 2, width: 20, height: 20))
-        self.titleLabel = NSTextField(labelWithString: item.title)
+        self.titleLabel = NSTextField(labelWithString: displayTitle)
         self.closeBtn = NSButton(frame: NSRect(x: frame.width - 24, y: (frame.height - 18) / 2, width: 18, height: 18))
         super.init(frame: frame)
 
         wantsLayer = true
-        toolTip = item.project.isEmpty ? item.title : "\(item.project) · \(item.title)"
+        toolTip = item.project.isEmpty ? displayTitle : "\(item.project) · \(displayTitle)"
 
         effectView.material = .hudWindow
         effectView.blendingMode = .behindWindow
@@ -133,7 +149,7 @@ final class SessionPillView: NSView {
         closeBtn.isBordered = false
         closeBtn.font = NSFont.systemFont(ofSize: 13.5, weight: .medium)
         closeBtn.contentTintColor = .secondaryLabelColor
-        closeBtn.alphaValue = 0.0
+        closeBtn.isHidden = true
         closeBtn.target = self
         closeBtn.action = #selector(dismissClicked)
         effectView.addSubview(closeBtn)
@@ -143,14 +159,31 @@ final class SessionPillView: NSView {
 
     private func updateBorderColor() {
         let color: NSColor
-        if item.status == "done" {
+        switch item.status {
+        case .done:
             color = NSColor(calibratedRed: 0.24, green: 0.86, blue: 0.56, alpha: isHovering ? 0.80 : 0.42)
-        } else if item.status == "error" {
+        case .error:
             color = NSColor(calibratedRed: 1.0, green: 0.40, blue: 0.38, alpha: isHovering ? 0.85 : 0.48)
-        } else {
+        case .working:
             color = NSColor(calibratedRed: 0.36, green: 0.88, blue: 1.0, alpha: isHovering ? 0.78 : 0.36)
         }
         effectView.layer?.borderColor = color.cgColor
+    }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        return true
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        let local = convert(point, from: superview)
+        if !closeBtn.isHidden && closeBtn.frame.contains(local) {
+            return closeBtn
+        }
+        return bounds.contains(local) ? self : nil
+    }
+
+    override func resetCursorRects() {
+        addCursorRect(bounds, cursor: .pointingHand)
     }
 
     override func updateTrackingAreas() {
@@ -169,20 +202,22 @@ final class SessionPillView: NSView {
     override func mouseEntered(with event: NSEvent) {
         isHovering = true
         updateBorderColor()
-        closeBtn.animator().alphaValue = 0.85
-        NSCursor.pointingHand.push()
+        closeBtn.isHidden = false
     }
 
     override func mouseExited(with event: NSEvent) {
         isHovering = false
         updateBorderColor()
-        closeBtn.animator().alphaValue = 0.0
-        NSCursor.pop()
+        closeBtn.isHidden = true
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        // Explicit override guarantees mouseUp delivery in non-activating panels
     }
 
     override func mouseUp(with event: NSEvent) {
         let pt = convert(event.locationInWindow, from: nil)
-        if closeBtn.frame.contains(pt) && closeBtn.alphaValue > 0.1 {
+        if !closeBtn.isHidden && closeBtn.frame.contains(pt) {
             return
         }
         if bounds.contains(pt) {

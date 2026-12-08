@@ -29,9 +29,43 @@ enum L10n {
     }
     static var resetPosition: String { t("Reset Pet to Top-Right", "重置桌宠到右上角") }
     static var quit: String { t("Quit AgyPet", "退出 AgyPet") }
+
+    static var loginItemErrorTitle: String { t("Could not update Launch at Login", "无法更新开机自启动设置") }
+    static var loginItemApprovalBody: String {
+        t("Please approve AgyPet in System Settings → General → Login Items.",
+          "请在「系统设置 → 通用 → 登录项」中允许 AgyPet。")
+    }
+    static var axAlertTitle: String { t("Accessibility Permission Required", "需要辅助功能权限") }
+    static var axAlertBody: String {
+        t("Grant Accessibility access to AgyPet so clicking a session pill jumps directly to that conversation.",
+          "授予 AgyPet 辅助功能权限后，点击会话胶囊即可直接跳转到对应对话。")
+    }
+    static var openSettings: String { t("Open Settings", "打开设置") }
+    static var cancel: String { t("Cancel", "取消") }
+    static var staleSuffix: String { t(" (may be stale)", "（可能已失联）") }
 }
 
-// MARK: - Data Models
+// MARK: - Strongly Typed Status & Mood
+
+enum SessionStatus: String, Codable {
+    case working
+    case done
+    case error
+
+    init(from decoder: Decoder) throws {
+        let raw = (try? decoder.singleValueContainer().decode(String.self)) ?? "done"
+        self = SessionStatus(rawValue: raw) ?? .done
+    }
+}
+
+enum PetMood: String {
+    case idle
+    case working
+    case done
+    case error
+}
+
+// MARK: - Hook State File (Read-Only in Swift; Written Exclusively by pet-hook.py)
 
 struct ConversationItem: Codable {
     var conversationId: String
@@ -39,37 +73,100 @@ struct ConversationItem: Codable {
     var project: String
     var body: String
     var query: String
-    var status: String       // "working" | "done" | "error"
+    var status: SessionStatus
     var timestamp: Double
     var unread: Bool
-    var visible: Bool?
+    var visible: Bool
     var remoteURL: String?
 
-    var isVisiblePill: Bool {
-        if let v = visible { return v }
-        return status == "working" || unread
+    enum CodingKeys: String, CodingKey {
+        case conversationId, title, project, body, query, status, timestamp, unread, visible, remoteURL
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.conversationId = (try? c.decodeIfPresent(String.self, forKey: .conversationId)) ?? ""
+        self.title = (try? c.decodeIfPresent(String.self, forKey: .title)) ?? "Antigravity Session"
+        self.project = (try? c.decodeIfPresent(String.self, forKey: .project)) ?? ""
+        self.body = (try? c.decodeIfPresent(String.self, forKey: .body)) ?? ""
+        self.query = (try? c.decodeIfPresent(String.self, forKey: .query)) ?? ""
+        self.status = (try? c.decodeIfPresent(SessionStatus.self, forKey: .status)) ?? .done
+        self.timestamp = (try? c.decodeIfPresent(Double.self, forKey: .timestamp)) ?? 0
+        self.unread = (try? c.decodeIfPresent(Bool.self, forKey: .unread)) ?? false
+        if let v = try? c.decodeIfPresent(Bool.self, forKey: .visible) {
+            self.visible = v
+        } else {
+            self.visible = (self.status == .working || self.unread)
+        }
+        self.remoteURL = try? c.decodeIfPresent(String.self, forKey: .remoteURL)
     }
 }
 
-struct PetStateFile: Codable {
-    var state: String        // "idle" | "working" | "done" | "error"
+/// Wrapper allowing per-item tolerant decoding so one corrupt entry never breaks the entire file.
+private struct LossyConversationItem: Decodable {
+    let value: ConversationItem?
+
+    init(from decoder: Decoder) throws {
+        self.value = try? ConversationItem(from: decoder)
+    }
+}
+
+struct PetStateFile: Decodable {
+    var schemaVersion: Int
+    var state: String
     var recent: [ConversationItem]
     var updatedAt: Double
     var eventSeq: Int
+
+    enum CodingKeys: String, CodingKey {
+        case schemaVersion, state, recent, updatedAt, eventSeq
+    }
+
+    init(schemaVersion: Int = 1, state: String = "idle", recent: [ConversationItem] = [], updatedAt: Double = 0, eventSeq: Int = -1) {
+        self.schemaVersion = schemaVersion
+        self.state = state
+        self.recent = recent
+        self.updatedAt = updatedAt
+        self.eventSeq = eventSeq
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.schemaVersion = (try? c.decodeIfPresent(Int.self, forKey: .schemaVersion)) ?? 1
+        self.state = (try? c.decodeIfPresent(String.self, forKey: .state)) ?? "idle"
+        let lossy = (try? c.decodeIfPresent([LossyConversationItem].self, forKey: .recent)) ?? []
+        self.recent = lossy.compactMap { $0.value }.filter { !$0.conversationId.isEmpty }
+        self.updatedAt = (try? c.decodeIfPresent(Double.self, forKey: .updatedAt)) ?? 0
+        self.eventSeq = (try? c.decodeIfPresent(Int.self, forKey: .eventSeq)) ?? 0
+    }
 }
 
-struct PetPrefs: Codable {
-    var x: Double?
-    var y: Double?
-    var soundEnabled: Bool
-    var petVisible: Bool
+// MARK: - Swift-Owned UI State (Written Exclusively by AgyPet.app -> Eliminates Dual-Writer Race)
+
+struct PetUIState: Codable {
+    var dismissed: [String: Double] = [:]      // conversationId -> timestamp when dismissed
+    var titleOverrides: [String: String] = [:] // conversationId -> real sidebar title
 }
 
-// MARK: - Paths
+// MARK: - Paths & Secure File Helper
 
 enum PetPaths {
     static let hooksDir = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent(".gemini/config/hooks")
     static let stateFile = hooksDir.appendingPathComponent("pet-state.json")
-    static let prefsFile = hooksDir.appendingPathComponent("pet-prefs.json")
+    static let uiStateFile = hooksDir.appendingPathComponent("pet-ui.json")
+    static let legacyPrefsFile = hooksDir.appendingPathComponent("pet-prefs.json")
+
+    static func writePrivateData(_ data: Data, to url: URL) {
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let tmp = url.appendingPathExtension("tmp")
+        do {
+            try data.write(to: tmp, options: [])
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: tmp.path)
+            _ = try FileManager.default.replaceItemAt(url, withItemAt: tmp)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        } catch {
+            try? FileManager.default.removeItem(at: tmp)
+        }
+    }
 }

@@ -3,9 +3,25 @@ import Cocoa
 // MARK: - Cute Vector Cosmic Cat Desktop Pet
 
 final class CosmicPetView: NSView {
-    var mode: String = "idle" // idle | working | done | error
-    var unreadCount: Int = 0
-    var isHovering: Bool = false
+    var mode: PetMood = .idle {
+        didSet {
+            if oldValue != mode {
+                updateAnimationTimer()
+                needsDisplay = true
+            }
+        }
+    }
+    var unreadCount: Int = 0 {
+        didSet {
+            if oldValue != unreadCount { needsDisplay = true }
+        }
+    }
+    var isAnimating: Bool = true {
+        didSet {
+            if oldValue != isAnimating { updateAnimationTimer() }
+        }
+    }
+    private(set) var isHovering: Bool = false
 
     var onShortClick: (() -> Void)?
     var onRightClick: ((NSEvent) -> Void)?
@@ -24,17 +40,7 @@ final class CosmicPetView: NSView {
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
-        animTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
-            guard let self = self else { return }
-            let speed: CGFloat = (self.mode == "working") ? 0.16 : (self.mode == "done" ? 0.14 : 0.075)
-            self.phase += speed
-            if self.celebrationBoost > 0.01 {
-                self.celebrationBoost *= 0.92
-            } else {
-                self.celebrationBoost = 0
-            }
-            self.needsDisplay = true
-        }
+        updateAnimationTimer()
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -45,13 +51,63 @@ final class CosmicPetView: NSView {
 
     func triggerCelebrate() {
         celebrationBoost = 1.0
+        updateAnimationTimer()
+        needsDisplay = true
+    }
+
+    private func updateAnimationTimer() {
+        animTimer?.invalidate()
+        animTimer = nil
+        guard isAnimating else { return }
+
+        // Lower refresh rate (~10fps) in calm idle mode to minimize CPU; 30fps while active/celebrating
+        let active = (mode != .idle) || isHovering || celebrationBoost > 0.02
+        let interval: TimeInterval = active ? (1.0 / 30.0) : (1.0 / 10.0)
+
+        let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
+            guard let self = self else { return }
+            let step: CGFloat
+            switch self.mode {
+            case .working: step = 0.16
+            case .done: step = 0.14
+            case .error: step = 0.11
+            case .idle: step = active ? 0.075 : 0.22
+            }
+            self.phase += step
+            if self.celebrationBoost > 0.02 {
+                self.celebrationBoost *= 0.90
+            } else if self.celebrationBoost > 0 {
+                self.celebrationBoost = 0
+                if self.mode == .idle && !self.isHovering {
+                    self.updateAnimationTimer()
+                }
+            }
+            self.needsDisplay = true
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        animTimer = timer
+    }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        return true
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        let local = convert(point, from: superview)
+        // Let clicks on transparent outer margins pass through to underlying windows
+        let interactiveRect = bounds.insetBy(dx: 8, dy: 6)
+        return interactiveRect.contains(local) ? self : nil
+    }
+
+    override func resetCursorRects() {
+        addCursorRect(bounds.insetBy(dx: 8, dy: 6), cursor: .pointingHand)
     }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         if let ref = trackingRef { removeTrackingArea(ref) }
         let area = NSTrackingArea(
-            rect: bounds,
+            rect: bounds.insetBy(dx: 8, dy: 6),
             options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
             owner: self,
             userInfo: nil
@@ -63,12 +119,14 @@ final class CosmicPetView: NSView {
     override func mouseEntered(with event: NSEvent) {
         isHovering = true
         celebrationBoost = max(celebrationBoost, 0.35)
-        NSCursor.pointingHand.push()
+        updateAnimationTimer()
+        needsDisplay = true
     }
 
     override func mouseExited(with event: NSEvent) {
         isHovering = false
-        NSCursor.pop()
+        updateAnimationTimer()
+        needsDisplay = true
     }
 
     override func mouseDown(with event: NSEvent) {
@@ -110,7 +168,7 @@ final class CosmicPetView: NSView {
         NSGraphicsContext.current?.imageInterpolation = .high
 
         let w = bounds.width
-        let amp: CGFloat = (mode == "done") ? 4.5 : (mode == "working" ? 3.2 : 2.5)
+        let amp: CGFloat = (mode == .done) ? 4.5 : (mode == .working ? 3.2 : 2.5)
         let bob = sin(phase) * amp + celebrationBoost * 6.0
 
         // Floating shadow
@@ -132,13 +190,13 @@ final class CosmicPetView: NSView {
         // Ambient glow
         let glowColor: NSColor
         switch mode {
-        case "working":
+        case .working:
             glowColor = NSColor(calibratedRed: 0.20, green: 0.82, blue: 1.0, alpha: 0.30)
-        case "done":
+        case .done:
             glowColor = NSColor(calibratedRed: 0.22, green: 0.90, blue: 0.56, alpha: 0.34)
-        case "error":
+        case .error:
             glowColor = NSColor(calibratedRed: 1.0, green: 0.36, blue: 0.36, alpha: 0.34)
-        default:
+        case .idle:
             glowColor = NSColor(calibratedRed: 0.45, green: 0.52, blue: 1.0, alpha: isHovering ? 0.34 : 0.20)
         }
         let pulse = 1.0 + 0.06 * sin(phase * 1.4)
@@ -152,12 +210,12 @@ final class CosmicPetView: NSView {
         let bodyPath = NSBezierPath(roundedRect: bodyRect, xRadius: bodyRect.width * 0.46, yRadius: bodyRect.height * 0.46)
         let bodyGrad: NSGradient?
         switch mode {
-        case "done":
+        case .done:
             bodyGrad = NSGradient(
                 starting: NSColor(calibratedRed: 0.24, green: 0.82, blue: 0.72, alpha: 1.0),
                 ending: NSColor(calibratedRed: 0.28, green: 0.50, blue: 0.98, alpha: 1.0)
             )
-        case "error":
+        case .error:
             bodyGrad = NSGradient(
                 starting: NSColor(calibratedRed: 1.0, green: 0.45, blue: 0.42, alpha: 1.0),
                 ending: NSColor(calibratedRed: 0.80, green: 0.22, blue: 0.46, alpha: 1.0)
@@ -185,11 +243,11 @@ final class CosmicPetView: NSView {
 
         drawFace(visor: visor)
 
-        if mode == "working" || mode == "done" {
-            let orbitAngle = phase * (mode == "working" ? 1.6 : 1.0)
+        if mode == .working || mode == .done {
+            let orbitAngle = phase * (mode == .working ? 1.6 : 1.0)
             let cx = bodyRect.midX + cos(orbitAngle) * (bodyRect.width * 0.58)
             let cy = bodyRect.midY + sin(orbitAngle) * (bodyRect.height * 0.28) + 8
-            let starColor: NSColor = (mode == "done")
+            let starColor: NSColor = (mode == .done)
                 ? NSColor(calibratedRed: 1.0, green: 0.88, blue: 0.32, alpha: 0.95)
                 : NSColor(calibratedRed: 0.48, green: 0.96, blue: 1.0, alpha: 0.95)
             starColor.setFill()
@@ -199,7 +257,7 @@ final class CosmicPetView: NSView {
         if unreadCount > 0 {
             let badgeSize: CGFloat = 20
             let badgeRect = NSRect(x: bodyRect.maxX - 10, y: bodyRect.maxY - 10, width: badgeSize, height: badgeSize)
-            let badgeColor: NSColor = (mode == "error")
+            let badgeColor: NSColor = (mode == .error)
                 ? NSColor.systemRed
                 : NSColor(calibratedRed: 0.18, green: 0.78, blue: 0.48, alpha: 1.0)
             badgeColor.setFill()
@@ -235,9 +293,9 @@ final class CosmicPetView: NSView {
             earPath.line(to: NSPoint(x: bodyRect.maxX - 20, y: bodyRect.maxY - 3))
         }
         earPath.close()
-        let earColor: NSColor = (mode == "done")
+        let earColor: NSColor = (mode == .done)
             ? NSColor(calibratedRed: 0.24, green: 0.78, blue: 0.76, alpha: 1.0)
-            : (mode == "error"
+            : (mode == .error
                ? NSColor(calibratedRed: 0.94, green: 0.38, blue: 0.42, alpha: 1.0)
                : NSColor(calibratedRed: 0.42, green: 0.55, blue: 1.0, alpha: 1.0))
         earColor.setFill()
@@ -247,9 +305,9 @@ final class CosmicPetView: NSView {
     private func drawFace(visor: NSRect) {
         let eyeColor: NSColor
         switch mode {
-        case "done":
+        case .done:
             eyeColor = NSColor(calibratedRed: 0.44, green: 1.0, blue: 0.76, alpha: 1.0)
-        case "error":
+        case .error:
             eyeColor = NSColor(calibratedRed: 1.0, green: 0.52, blue: 0.48, alpha: 1.0)
         default:
             eyeColor = NSColor(calibratedRed: 0.52, green: 0.96, blue: 1.0, alpha: 1.0)
@@ -259,7 +317,7 @@ final class CosmicPetView: NSView {
         let rightX = visor.maxX - visor.width * 0.28
         let midY = visor.midY + 1
 
-        if mode == "done" || isHovering {
+        if mode == .done || isHovering {
             eyeColor.setStroke()
             for cx in [leftX, rightX] {
                 let arc = NSBezierPath()
@@ -276,7 +334,7 @@ final class CosmicPetView: NSView {
             NSColor(calibratedRed: 1.0, green: 0.52, blue: 0.72, alpha: 0.55).setFill()
             NSBezierPath(ovalIn: NSRect(x: leftX - 6, y: midY - 6.5, width: 5.5, height: 3.0)).fill()
             NSBezierPath(ovalIn: NSRect(x: rightX + 0.5, y: midY - 6.5, width: 5.5, height: 3.0)).fill()
-        } else if mode == "error" {
+        } else if mode == .error {
             eyeColor.setStroke()
             let l = NSBezierPath()
             l.move(to: NSPoint(x: leftX - 3.5, y: midY + 3))
@@ -296,8 +354,8 @@ final class CosmicPetView: NSView {
             r.lineJoinStyle = .round
             r.stroke()
         } else {
-            let lookOffsetX: CGFloat = (mode == "working") ? sin(phase * 0.8) * 2.5 : 0
-            let blinking = (mode == "idle") && (phase.truncatingRemainder(dividingBy: 14.0) > 13.45)
+            let lookOffsetX: CGFloat = (mode == .working) ? sin(phase * 0.8) * 2.5 : 0
+            let blinking = (mode == .idle) && (phase.truncatingRemainder(dividingBy: 14.0) > 13.45)
             let eyeH: CGFloat = blinking ? 1.8 : 6.4
             let eyeW: CGFloat = 5.4
             eyeColor.setFill()
@@ -305,7 +363,7 @@ final class CosmicPetView: NSView {
                 let r = NSRect(x: cx - eyeW / 2 + lookOffsetX, y: midY - eyeH / 2, width: eyeW, height: eyeH)
                 NSBezierPath(roundedRect: r, xRadius: eyeH / 2, yRadius: eyeH / 2).fill()
             }
-            if mode == "idle" {
+            if mode == .idle {
                 eyeColor.withAlphaComponent(0.75).setStroke()
                 let smile = NSBezierPath()
                 smile.move(to: NSPoint(x: visor.midX - 3, y: visor.minY + 5.5))
