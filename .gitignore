@@ -1,0 +1,11 @@
+dist/
+.build/
+*.app/
+*.icns
+*.iconset/
+*.cer
+*.pem
+*.p12
+__pycache__/
+*.pyc
+.DS_Store
